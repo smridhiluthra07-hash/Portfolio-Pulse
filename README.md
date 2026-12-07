@@ -2,10 +2,12 @@
 
 > **Status:** tested end to end with Gmail. The Outlook and Slack branches are built and covered by the automated tests, with live testing in progress. The Teams branch is included for Microsoft 365 work accounts and switched off by default.
 
-**Messy project-update emails in, a scored weekly leadership brief out.**
-An n8n pipeline that reads status updates from **Gmail, Outlook and Slack** (with a Microsoft Teams branch ready for work accounts) in 8 different formats, uses a free open-source LLM to extract the facts, decides status and priority in plain code, and emails leadership the 3 projects that need them this week.
+**Messy project updates in, a weekly brief of the decisions leadership needs to make out.**
+An n8n pipeline that reads status updates from **Gmail, Outlook and Slack** (with a Microsoft Teams branch ready for work accounts) in 8 different formats, uses a free open-source LLM to extract the facts, decides priority in plain code, and every Monday emails leadership the decisions they need to make (by deadline), the follow-ups, and a one-line status for every project.
 
 ![Sample weekly brief](docs/sample-brief.png)
+
+*Sample output: rendered from the bundled demo data by the workflow's own scoring and email code, with the AI's wording taken from the test fixtures.*
 
 ## The problem
 
@@ -17,7 +19,7 @@ Anyone running a founder's office, PMO or chief of staff function knows the Mond
 2. **Splits** each message into documents (body plus each attachment) and converts Excel and Word files to text.
 3. **Extracts facts with an LLM**: owner, milestone, dates, slips, blockers, dependencies, key-person risk, decisions needed.
 4. **Decides status in code**, from dates and signals. The colour written in an email is never trusted.
-5. **Scores attention** with transparent rules, picks the top 3, has the LLM write one "why" and one "ask" line for each, and emails the brief every Monday at 07:30.
+5. **Prioritises with transparent rules,** works out a decide-by date for each decision, flags work that has gone quiet, has the LLM word each line in plain English, and emails the brief every Monday at 07:30.
 
 **What the brief looks like, top to bottom (deliberately lean):**
 - **Headline:** "4 decisions needed, the first by Thu 10 Dec."
@@ -51,7 +53,7 @@ flowchart LR
   E --> F[(Data Table: project_updates)]
   G[Every Monday 07:30] --> H[Merge per project, infer status, score]
   F --> H
-  H --> I[LLM: why + ask for top 3]
+  H --> I[LLM: words each decision and status line]
   I --> J[HTML brief by email]
 ```
 
