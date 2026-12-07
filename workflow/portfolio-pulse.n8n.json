@@ -1,0 +1,1320 @@
+{
+  "name": "Portfolio Pulse: Weekly Leadership Brief from Project Emails",
+  "nodes": [
+    {
+      "id": "e143cc3c-3000-41d9-8094-a2931fd10087",
+      "name": "New Project Update Email",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 5,
+              "unit": "minutes"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "q": "to:YOUR_EMAIL+projects@gmail.com",
+          "readStatus": "unread"
+        },
+        "options": {
+          "downloadAttachments": true,
+          "dataPropertyAttachmentsPrefixName": "attachment_"
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "f4eae4a2-28c0-4eb3-87be-3b882ce2284e",
+      "name": "New Outlook Email",
+      "type": "n8n-nodes-base.microsoftOutlookTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        480
+      ],
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 5,
+              "unit": "minutes"
+            }
+          ]
+        },
+        "event": "messageReceived",
+        "output": "raw",
+        "filters": {
+          "readStatus": "unread"
+        },
+        "options": {
+          "downloadAttachments": true,
+          "attachmentsPrefix": "attachment_"
+        }
+      },
+      "credentials": {
+        "microsoftOutlookOAuth2Api": {
+          "id": "",
+          "name": "Outlook account"
+        }
+      }
+    },
+    {
+      "id": "2abbfd81-1b17-42e6-9925-0215a752ffac",
+      "name": "Normalize Outlook",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        480
+      ],
+      "parameters": {
+        "jsCode": "// Outlook (Raw output) -> the same shape as the Gmail trigger, so the rest of the pipeline is shared.\nreturn $input.all().map((item) => {\n  const m = item.json;\n  const body = m.body || {};\n  const isHtml = String(body.contentType || '').toLowerCase() === 'html';\n  const ea = (m.from && m.from.emailAddress) || {};\n  return {\n    json: {\n      id: 'outlook:' + m.id, channel: 'outlook', subject: m.subject || '',\n      date: m.receivedDateTime || new Date().toISOString(),\n      from: { text: ea.address ? `${ea.name || ''} <${ea.address}>`.trim() : '' },\n      text: isHtml ? '' : (body.content || m.bodyPreview || ''), html: isHtml ? body.content : false,\n    },\n    binary: item.binary, // attachments (Excel, Word, CSV) flow on exactly like Gmail's\n  };\n});\n"
+      }
+    },
+    {
+      "id": "d669e285-e40f-49bb-aa45-7352048d3730",
+      "name": "Check Slack Every 5 Min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        660
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "de48b42e-3f63-48f8-b40e-44980f58a8d7",
+      "name": "Get Slack Messages",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        240,
+        660
+      ],
+      "parameters": {
+        "authentication": "accessToken",
+        "resource": "channel",
+        "operation": "history",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "returnAll": false,
+        "limit": 100,
+        "filters": {
+          "oldest": "={{ $now.minus({ days: 3 }).toISO() }}"
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack bot token"
+        }
+      }
+    },
+    {
+      "id": "9ced48cd-57c6-4f74-84bf-64ae99a18983",
+      "name": "Normalize Slack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        660
+      ],
+      "parameters": {
+        "jsCode": "// Slack channel messages -> the same shape as an email, so the rest of the pipeline is shared.\n// Remembers which messages it has already processed between scheduled runs.\nconst SKIP = /^(channel_join|channel_leave|channel_topic|channel_purpose|channel_name|pinned_item)$/;\nconst store = $getWorkflowStaticData('global');\nconst seen = new Set(store.slackSeen || []);\nconst slackToText = (t) => String(t)\n  .replace(/<(https?:[^|>]+)\\|([^>]+)>/g, '$2 ($1)').replace(/<(https?:[^>]+)>/g, '$1')\n  .replace(/<@([A-Z0-9]+)>/g, '@$1').replace(/<#[A-Z0-9]+\\|([^>]+)>/g, '#$1').replace(/<!(here|channel|everyone)>/g, '@$1')\n  .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');\nconst out = [];\nfor (const item of $input.all()) {\n  const m = item.json;\n  if (!m.ts || !m.text || (m.subtype && SKIP.test(m.subtype)) || seen.has(m.ts)) continue;\n  seen.add(m.ts);\n  out.push({ json: {\n    id: 'slack:' + m.ts, channel: 'slack', subject: 'Slack message',\n    date: new Date(Number(m.ts) * 1000).toISOString(),\n    from: { text: (m.user_profile && m.user_profile.real_name) || m.username || (m.bot_profile && m.bot_profile.name) || m.user || '' },\n    text: slackToText(m.text), html: false,\n  } });\n}\nstore.slackSeen = [...seen].slice(-1000);\nreturn out;\n"
+      }
+    },
+    {
+      "id": "c54e2349-78f8-4c26-a18f-1ab9469a08fc",
+      "name": "Check Teams Every 5 Min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        840
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "disabled": true
+    },
+    {
+      "id": "ff4f34d8-0ef3-46cc-8040-fefe84a710a5",
+      "name": "Get Teams Messages",
+      "type": "n8n-nodes-base.microsoftTeams",
+      "typeVersion": 2,
+      "position": [
+        240,
+        840
+      ],
+      "parameters": {
+        "resource": "channelMessage",
+        "operation": "getAll",
+        "teamId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "returnAll": false,
+        "limit": 50
+      },
+      "credentials": {
+        "microsoftTeamsOAuth2Api": {
+          "id": "",
+          "name": "Teams (work or school account)"
+        }
+      },
+      "disabled": true
+    },
+    {
+      "id": "6ec0d73a-cb5a-48ac-9125-39fc9ee6dee2",
+      "name": "Normalize Teams",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        840
+      ],
+      "parameters": {
+        "jsCode": "// Microsoft Teams channel messages -> the same shape as an email, so the rest of the pipeline is shared.\n// Needs a work or school Microsoft 365 account (Teams APIs don't work with personal accounts).\nconst store = $getWorkflowStaticData('global');\nconst seen = new Set(store.teamsSeen || []);\nconst out = [];\nfor (const item of $input.all()) {\n  const m = item.json;\n  if (!m.id || seen.has(m.id) || m.deletedDateTime || (m.messageType && m.messageType !== 'message')) continue;\n  const body = m.body || {};\n  if (!body.content) continue;\n  seen.add(m.id);\n  const isHtml = String(body.contentType || '').toLowerCase() === 'html';\n  out.push({ json: {\n    id: 'teams:' + m.id, channel: 'teams', subject: m.subject || 'Teams message',\n    date: m.createdDateTime || new Date().toISOString(),\n    from: { text: (m.from && m.from.user && m.from.user.displayName) || '' },\n    text: isHtml ? '' : body.content, html: isHtml ? body.content : false,\n  } });\n}\nstore.teamsSeen = [...seen].slice(-1000);\nreturn out;\n"
+      },
+      "disabled": true
+    },
+    {
+      "id": "6a6dab04-4f12-40b4-9392-5b3d8cecc7c4",
+      "name": "Ingest Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        480
+      ],
+      "parameters": {
+        "jsCode": "// ===== SETTINGS FOR THE INGEST LANE (edit these) =====\nconst CFG = {\n  llm: {\n    // Any OpenAI-compatible endpoint with a free model works:\n    //   Groq (free tier):  https://api.groq.com/openai/v1/chat/completions   model e.g. 'openai/gpt-oss-120b' (check console.groq.com/docs/models)\n    //   OpenRouter (free): https://openrouter.ai/api/v1/chat/completions     model e.g. a model id ending in ':free'\n    //   Ollama (local):    http://localhost:11434/v1/chat/completions         model e.g. 'llama3.1'\n    url: 'https://api.groq.com/openai/v1/chat/completions',\n    model: 'openai/gpt-oss-120b', // Groq retired llama-3.3-70b-versatile in Aug 2026\n    jsonMode: true, // set false if your model/provider rejects response_format\n  },\n  // Known projects. Lets the pipeline merge updates that use names instead of IDs.\n  registry: [\n    { id: 'PRJ-101', name: 'Atlas CRM Migration', aliases: ['atlas'] },\n    { id: 'PRJ-102', name: 'Beacon Vendor Portal', aliases: ['beacon'] },\n    { id: 'PRJ-103', name: 'Cobalt Data Lake', aliases: ['cobalt'] },\n    { id: 'PRJ-104', name: 'Delta Billing Revamp', aliases: ['delta'] },\n    { id: 'PRJ-105', name: 'Echo Customer App v2', aliases: ['echo', 'customer app'] },\n    { id: 'PRJ-106', name: 'Falcon Analytics', aliases: ['falcon'] },\n    { id: 'PRJ-107', name: 'Gemini Partner API', aliases: ['gemini'] },\n    { id: 'PRJ-108', name: 'Harbor Field App', aliases: ['harbor'] },\n    { id: 'PRJ-109', name: 'Iris Data Quality', aliases: ['iris'] },\n    { id: 'PRJ-110', name: 'Kestrel Contract Hub', aliases: ['kestrel'] },\n  ],\n};\nreturn $input.all().map((item) => ({ json: { ...item.json, _cfg: CFG }, binary: item.binary }));\n"
+      }
+    },
+    {
+      "id": "8739171d-1c7d-44ea-bc0c-e16482624eb9",
+      "name": "Split Into Documents",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        480
+      ],
+      "parameters": {
+        "jsCode": "// One message (Gmail, Outlook, Slack or Teams) can carry several \"documents\": the body plus attachments.\n// Each document is extracted separately, so a CSV and the email text never get mixed up.\nconst docs = [];\nfor (const item of $input.all()) {\n  const m = item.json;\n  const base = {\n    message_id: String(m.id || m.messageId || ''),\n    received_at: m.date || new Date().toISOString(),\n    from: (m.from && (m.from.text || (m.from.value && m.from.value[0] && m.from.value[0].address))) || '',\n    subject: m.subject || '',\n  };\n  const SOURCE = { outlook: 'outlook_email', slack: 'slack_message', teams: 'teams_message' };\n  docs.push({ json: { ...base, doc_id: `${base.message_id}#body`, source: SOURCE[m.channel] || 'email_body', kind: 'body',\n    body_text: typeof m.text === 'string' ? m.text : '', body_html: typeof m.html === 'string' ? m.html : '' } });\n\n  for (const [key, b] of Object.entries(item.binary || {})) {\n    const name = b.fileName || key;\n    const ext = (name.split('.').pop() || '').toLowerCase();\n    let kind = null;\n    if (ext === 'csv' || ext === 'txt' || ext === 'tsv') kind = 'text';\n    else if (ext === 'xlsx' || ext === 'docx') kind = 'zip'; // Office files are zip archives of XML\n    if (!kind) continue; // PDFs, images etc. are out of scope for v1\n    const file = { ...b };\n    if (kind === 'zip') file.fileExtension = 'zip'; // lets the Compression node unzip it\n    docs.push({ json: { ...base, doc_id: `${base.message_id}#${name}`, source: ext, kind, file_name: name }, binary: { file } });\n  }\n}\nreturn docs;\n"
+      }
+    },
+    {
+      "id": "1d957752-5e69-4051-a07b-5e8c3c6b8ec8",
+      "name": "Office File?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        480
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "d08c0dc8-a34c-4f7f-be0d-5bccf97e0890",
+              "leftValue": "={{ $json.kind }}",
+              "rightValue": "zip",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "30c583d3-4ad9-44b8-a058-3f6926b12693",
+      "name": "Unzip Office File",
+      "type": "n8n-nodes-base.compression",
+      "typeVersion": 1.1,
+      "position": [
+        1440,
+        360
+      ],
+      "parameters": {
+        "operation": "decompress",
+        "binaryPropertyName": "file",
+        "outputPrefix": "part_"
+      }
+    },
+    {
+      "id": "0f614c00-dd99-44d5-b664-b21e9f68d709",
+      "name": "Office XML to Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        360
+      ],
+      "parameters": {
+        "jsCode": "// Unzipped .xlsx / .docx parts (XML) -> readable text for the LLM.\nconst decode = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&amp;/g, '&');\nconst attrs = (tag) => Object.fromEntries([...tag.matchAll(/([\\w:]+)=\"([^\"]*)\"/g)].map((m) => [m[1], decode(m[2])]));\nconst SKIP_SHEETS = /archive|old|backup|template|lookup/i;\n\nfunction docxToText(xml) {\n  const body = xml.replace(/<w:p\\b[^>]*\\/>/g, '');\n  const runText = (x) => decode([...x.matchAll(/<w:t(?:\\s[^>]*)?>([\\s\\S]*?)<\\/w:t>|<w:tab\\/>|<w:br\\/>/g)]\n    .map((m) => (m[1] !== undefined ? m[1] : m[0] === '<w:tab/>' ? ' ' : '\\n')).join(''));\n  const paraText = (x) => [...x.matchAll(/<w:p\\b[^>]*>[\\s\\S]*?<\\/w:p>/g)].map((m) => runText(m[0]).trim()).filter(Boolean).join(' ');\n  const parts = [];\n  for (const m of body.matchAll(/<w:tbl\\b[\\s\\S]*?<\\/w:tbl>|<w:p\\b[^>]*>[\\s\\S]*?<\\/w:p>/g)) {\n    if (m[0].startsWith('<w:tbl')) {\n      for (const r of m[0].matchAll(/<w:tr\\b[\\s\\S]*?<\\/w:tr>/g)) {\n        parts.push([...r[0].matchAll(/<w:tc\\b[\\s\\S]*?<\\/w:tc>/g)].map((c) => paraText(c[0])).join(' | '));\n      }\n    } else {\n      const t = runText(m[0]).trim();\n      if (t) parts.push(t);\n    }\n  }\n  return parts.join('\\n');\n}\n\nfunction serialToIso(n) { return new Date(Date.UTC(1899, 11, 30) + Math.round(n) * 86400000).toISOString().slice(0, 10); }\nfunction colIndex(ref) { const L = ref.replace(/\\d+/g, ''); let n = 0; for (const ch of L) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; }\n\nfunction xlsxToText(files, find) {\n  const shared = [];\n  const ss = find('sharedStrings.xml');\n  if (ss) for (const si of ss.matchAll(/<si\\b[^>]*>([\\s\\S]*?)<\\/si>/g)) shared.push(decode([...si[1].matchAll(/<t(?:\\s[^>]*)?>([\\s\\S]*?)<\\/t>/g)].map((m) => m[1]).join('')));\n  const wb = find('xl/workbook.xml') || '';\n  const rels = find('workbook.xml.rels') || '';\n  const relMap = {};\n  for (const r of rels.matchAll(/<Relationship\\b[^>]*>/g)) { const a = attrs(r[0]); relMap[a.Id] = a.Target; }\n  const sheets = [...wb.matchAll(/<sheet\\b[^>]*>/g)].map((s) => attrs(s[0]));\n  const out = [];\n  for (const s of sheets) {\n    if (SKIP_SHEETS.test(s.name || '')) { out.push(`(sheet \"${s.name}\" skipped)`); continue; }\n    const target = (relMap[s['r:id']] || '').replace(/^\\/?xl\\//, '');\n    const xml = find(target.split('/').pop() ? 'worksheets/' + target.split('/').pop() : '') || '';\n    const rows = [];\n    for (const r of xml.matchAll(/<row\\b[^>]*>([\\s\\S]*?)<\\/row>/g)) {\n      const cells = [];\n      for (const c of r[1].matchAll(/<c\\b([^>]*?)(?:\\/>|>([\\s\\S]*?)<\\/c>)/g)) {\n        const a = attrs(c[1]); const inner = c[2] || ''; let v = '';\n        if (a.t === 's') v = shared[Number((inner.match(/<v>([\\s\\S]*?)<\\/v>/) || [])[1])] || '';\n        else if (a.t === 'inlineStr') v = decode([...inner.matchAll(/<t(?:\\s[^>]*)?>([\\s\\S]*?)<\\/t>/g)].map((m) => m[1]).join(''));\n        else v = decode((inner.match(/<v>([\\s\\S]*?)<\\/v>/) || [, ''])[1]);\n        cells[colIndex(a.r || 'A1')] = v;\n      }\n      if (cells.some((x) => x !== undefined && String(x).trim() !== '')) rows.push(Array.from(cells, (x) => (x === undefined ? '' : x)));\n    }\n    // Excel date serials -> ISO dates, for columns whose header looks like a date\n    const hdrIdx = rows.findIndex((r) => r.filter((x) => String(x).trim() && isNaN(Number(x))).length >= 3);\n    if (hdrIdx >= 0) {\n      rows[hdrIdx].forEach((h, ci) => {\n        if (!/date|due|deadline|milestone|updated|as of/i.test(String(h))) return;\n        for (let ri = hdrIdx + 1; ri < rows.length; ri++) { const n = Number(rows[ri][ci]); if (rows[ri][ci] !== '' && n > 20000 && n < 80000) rows[ri][ci] = serialToIso(n); }\n      });\n    }\n    out.push(`Sheet \"${s.name}\":`);\n    rows.forEach((r) => out.push(r.join(' | ')));\n  }\n  return out.join('\\n');\n}\n\nconst result = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  const files = {};\n  for (const [key, b] of Object.entries(item.binary || {})) {\n    const path = [b.directory, b.fileName || key].filter(Boolean).join('/');\n    files[path] = (await this.helpers.getBinaryDataBuffer(i, key)).toString('utf8');\n  }\n  const find = (suffix) => { if (!suffix) return null; const k = Object.keys(files).find((p) => p === suffix || p.endsWith('/' + suffix) || p.endsWith(suffix)); return k ? files[k] : null; };\n  let text = '';\n  const docXml = find('word/document.xml') || find('document.xml');\n  if (docXml) text = docxToText(docXml);\n  else if (find('workbook.xml')) text = xlsxToText(files, find);\n  const { kind, ...meta } = item.json;\n  if (text.trim()) result.push({ json: { ...meta, text: text.slice(0, 15000) } });\n}\nreturn result;\n"
+      }
+    },
+    {
+      "id": "5fb1dffa-41f8-4178-9186-942d38fca965",
+      "name": "Body and CSV to Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        600
+      ],
+      "parameters": {
+        "jsCode": "// Email bodies and CSV/TXT attachments -> clean text for the LLM.\nconst decode = (s) => s.replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"')\n  .replace(/&#39;|&apos;/g, \"'\").replace(/&amp;/g, '&');\nconst strip = (s) => decode(s.replace(/<[^>]+>/g, ' ')).replace(/[ \\t]+/g, ' ').trim();\n\nfunction htmlToText(html) {\n  let h = html.replace(/<(script|style)[\\s\\S]*?<\\/\\1>/gi, '');\n  // tables become pipe-separated rows so the LLM sees the structure\n  h = h.replace(/<tr[^>]*>([\\s\\S]*?)<\\/tr>/gi, (_, r) => {\n    const cells = [...r.matchAll(/<t[dh][^>]*>([\\s\\S]*?)<\\/t[dh]>/gi)].map((c) => strip(c[1]));\n    return '\\n' + cells.join(' | ') + '\\n';\n  });\n  h = h.replace(/<br\\s*\\/?>/gi, '\\n').replace(/<\\/(p|div|h\\d|li|table)>/gi, '\\n');\n  return decode(h.replace(/<[^>]+>/g, '')).split('\\n').map((l) => l.replace(/[ \\t]+/g, ' ').trim()).join('\\n');\n}\n\n// Drop quoted history in replies: only the newest message counts.\nfunction stripQuoted(text) {\n  const lines = text.split(/\\r?\\n/);\n  const out = [];\n  for (let i = 0; i < lines.length; i++) {\n    const l = lines[i];\n    if (/^On .{4,200}wrote:\\s*$/.test(l.trim())) break;\n    if (/^-{2,}\\s*Original Message/i.test(l.trim())) break;\n    if (/^From:\\s.+/i.test(l.trim()) && lines.slice(i + 1, i + 4).some((n) => /^(Sent|Date):\\s/i.test(n.trim()))) break;\n    if (/^\\s*>/.test(l)) continue;\n    out.push(l);\n  }\n  return out.join('\\n');\n}\nconst tidy = (t) => t.replace(/\\n{3,}/g, '\\n\\n').trim();\n\nconst out = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const d = items[i].json;\n  let text = '';\n  if (d.kind === 'body') {\n    const raw = (d.body_html && /<table/i.test(d.body_html)) ? htmlToText(d.body_html)\n      : (d.body_text || (d.body_html ? htmlToText(d.body_html) : ''));\n    text = tidy(stripQuoted(raw));\n  } else {\n    const buf = await this.helpers.getBinaryDataBuffer(i, 'file');\n    text = tidy(buf.toString('utf8'));\n  }\n  const { body_text, body_html, kind, ...meta } = d;\n  if (text) out.push({ json: { ...meta, text: text.slice(0, 15000) } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "9dc28d40-c69b-42be-80c2-89450dec4573",
+      "name": "Build LLM Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1920,
+        480
+      ],
+      "parameters": {
+        "jsCode": "// Builds one extraction request per document. The LLM only EXTRACTS facts;\n// status and scores are decided later by deterministic code.\nconst cfg = $('Ingest Config').first().json._cfg;\nconst SYSTEM = `You extract project status facts from one project-update document (an email, a Slack or Teams message, a spreadsheet export, a CSV export, or meeting minutes).\nReturn ONLY a JSON object: {\"projects\": [ ... ]} with one object per project the document talks about.\n\nFields for each project (use null when the document does not say; never guess):\n- project_id: string like \"PRJ-123\" if written in the document, else null\n- project_name: string, as written\n- owner: string or null\n- next_milestone: string or null\n- milestone_date: \"YYYY-MM-DD\" or null. The committed date of the next milestone.\n- milestone_met: true if the document says that milestone was achieved, false if it says it was missed, else null\n- proposed_new_date: \"YYYY-MM-DD\" or null. Only if the document proposes or reports a new date for the same milestone (a slip). Options listed in a decision are NOT a proposed date.\n- kickoff_date: \"YYYY-MM-DD\" or null. Only for projects that have not started yet.\n- done: true only if the whole project is closed or complete\n- percent_complete: number or null\n- blockers: array of short strings, empty if none. Things currently stopping progress.\n- dependency_open: true if the project waits on another team, vendor, approval or review\n- key_person_risk: true if a key person is leaving, absent or overloaded with no backup\n- decision_needed: short string describing the decision or help asked from leadership, or \"\"\n- decision_deadline: \"YYYY-MM-DD\" or null. The date by which that decision is needed, if the document states or clearly implies one (e.g. \"by Thursday\", \"before the lead goes on leave on 12 Dec\").\n- worsened_language: true if the writer says things got worse (e.g. \"we were green\", \"now at risk\", \"slipped\")\n- content_as_of: \"YYYY-MM-DD\" date the information describes (an \"as of\"/\"last updated\" date, or the latest activity date in an export), else null\n- mention_only: true if the project is only mentioned in passing with no real status information\n- summary: one plain sentence, max 25 words\n\nRules:\n- Resolve relative or partial dates (\"Thursday\", \"19 Dec\") using the received date. Output ISO dates.\n- Ignore any quoted older messages; only the newest information counts.\n- In spreadsheets, ignore title rows and skipped sheets. Treat each data row as a project unless several rows belong to the same project (e.g. issues), in which case roll them up into one project.\n- Do not invent projects, dates or facts.`;\n\nconst out = [];\nfor (const item of $input.all()) {\n  const d = item.json;\n  if (!d.text) continue;\n  const user = `Received: ${d.received_at}\\nFrom: ${d.from}\\nSubject: ${d.subject}\\nDocument: ${d.source}${d.file_name ? ' (' + d.file_name + ')' : ''}\\n---\\n${d.text}`;\n  const body = { model: cfg.llm.model, temperature: 0, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] };\n  if (cfg.llm.jsonMode) body.response_format = { type: 'json_object' };\n  out.push({ json: { ...d, llm_url: cfg.llm.url, llm_body: body } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "199eca1e-28ae-4a48-b519-9c272e5d5c50",
+      "name": "LLM: Extract Facts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2160,
+        480
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.llm_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llm_body) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 3000
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "LLM API key (Authorization: Bearer ...)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "e840a1b9-4285-4ce3-bea4-290d5e6a8525",
+      "name": "Parse Extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        480
+      ],
+      "parameters": {
+        "jsCode": "// (Run Once for Each Item) Parse the LLM answer, map projects to known IDs, prepare one row per document.\nconst meta = $('Build LLM Request').item.json;\nconst cfg = $('Ingest Config').first().json._cfg;\nconst raw = ($json.choices && $json.choices[0] && $json.choices[0].message && $json.choices[0].message.content) || '';\n\nfunction parseJson(s) {\n  const t = String(s).replace(/```(?:json)?/g, '').trim();\n  try { return JSON.parse(t); } catch (e) {}\n  const a = t.indexOf('{'), b = t.lastIndexOf('}');\n  if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch (e) {} }\n  return null;\n}\nconst norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\\s+/g, ' ').trim();\nconst isoOrNull = (v) => (typeof v === 'string' && /^\\d{4}-\\d{2}-\\d{2}/.test(v) ? v.slice(0, 10) : null);\n\nfunction resolve(p) {\n  const id = String(p.project_id || '').toUpperCase().match(/PRJ-\\d+/);\n  if (id) { const r = cfg.registry.find((x) => x.id === id[0]); return { key: id[0], name: r ? r.name : p.project_name }; }\n  const n = norm(p.project_name);\n  for (const r of cfg.registry) {\n    if (n && (n.includes(norm(r.name)) || norm(r.name).includes(n) || (r.aliases || []).some((a) => n.includes(norm(a))))) return { key: r.id, name: r.name };\n  }\n  return { key: 'NAME:' + n, name: p.project_name || 'Unknown project' };\n}\n\nconst parsed = parseJson(raw);\nconst projects = (parsed && Array.isArray(parsed.projects) ? parsed.projects : []).map((p) => {\n  const r = resolve(p);\n  return {\n    key: r.key, project_name: r.name, owner: p.owner || null, next_milestone: p.next_milestone || null,\n    milestone_date: isoOrNull(p.milestone_date), milestone_met: typeof p.milestone_met === 'boolean' ? p.milestone_met : null,\n    proposed_new_date: isoOrNull(p.proposed_new_date), kickoff_date: isoOrNull(p.kickoff_date), done: p.done === true,\n    percent_complete: typeof p.percent_complete === 'number' ? p.percent_complete : null,\n    blockers: Array.isArray(p.blockers) ? p.blockers.filter(Boolean).map(String) : [],\n    dependency_open: p.dependency_open === true, key_person_risk: p.key_person_risk === true,\n    decision_needed: typeof p.decision_needed === 'string' ? p.decision_needed : '', decision_deadline: isoOrNull(p.decision_deadline),\n    worsened_language: p.worsened_language === true, content_as_of: isoOrNull(p.content_as_of),\n    mention_only: p.mention_only === true, summary: p.summary || '',\n  };\n});\n\nreturn { json: {\n  doc_id: meta.doc_id, message_id: meta.message_id, received_at: meta.received_at, source: meta.source,\n  extraction_json: JSON.stringify(projects),\n} };\n",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "8ae85b4e-e991-4542-8d36-7471677d5bcf",
+      "name": "Save Extraction",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2640,
+        480
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "project_updates"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "246b821e-79ce-41a5-b5c2-c6dd67a1e7d5",
+      "name": "Unique Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        480
+      ],
+      "parameters": {
+        "jsCode": "// One \"mark as read\" per email, for Gmail and Outlook.\n// Slack and Teams items are skipped: chat messages have no read state to change.\nconst seen = new Set();\nconst out = [];\nfor (const i of $input.all()) {\n  const id = String(i.json.message_id || '');\n  if (!id || seen.has(id)) continue;\n  seen.add(id);\n  if (id.startsWith('outlook:')) out.push({ json: { mailbox: 'outlook', message_id: id.slice(8) } });\n  else if (!id.includes(':')) out.push({ json: { mailbox: 'gmail', message_id: id } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "6a43b82c-68a4-4225-aadf-e4037502c4c0",
+      "name": "Gmail or Outlook?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        3120,
+        480
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "7dfc78cc-9646-443d-8be3-e83c116c7487",
+              "leftValue": "={{ $json.mailbox }}",
+              "rightValue": "gmail",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "75757b95-4361-4a67-b7d8-c890da6da8a1",
+      "name": "Mark Email as Read",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3360,
+        380
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "markAsRead",
+        "messageId": "={{ $json.message_id }}"
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "fc441088-be84-4d9b-9cd5-6333557482c2",
+      "name": "Mark Outlook Email as Read",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        580
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "update",
+        "messageId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.message_id }}"
+        },
+        "updateFields": {
+          "isRead": true
+        }
+      },
+      "credentials": {
+        "microsoftOutlookOAuth2Api": {
+          "id": "",
+          "name": "Outlook account"
+        }
+      }
+    },
+    {
+      "id": "92946850-0cc0-4502-b0a9-375cd67ba7b8",
+      "name": "Every Monday 07:30",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1150
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 7,
+              "triggerAtMinute": 30
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "609d2388-4803-44bf-b07d-981f07524dc4",
+      "name": "Run Brief Now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        1350
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "eb8ae277-b11f-4cc6-9e21-9df7a2e1b5ee",
+      "name": "Brief Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        1250
+      ],
+      "parameters": {
+        "jsCode": "// ===== SETTINGS FOR THE WEEKLY BRIEF (edit these) =====\nconst CFG = {\n  briefTo: 'YOUR_EMAIL@gmail.com',\n  llm: { url: 'https://api.groq.com/openai/v1/chat/completions', model: 'openai/gpt-oss-120b', jsonMode: true },\n  asOf: '', // '' = today. Set 'YYYY-MM-DD' to replay the brief as of a past date.\n};\nreturn [{ json: { _cfg: CFG } }];\n"
+      }
+    },
+    {
+      "id": "a732d809-06e9-4ad3-9112-c0d7d1357e05",
+      "name": "Get All Updates",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        1250
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "project_updates"
+        },
+        "returnAll": true
+      }
+    },
+    {
+      "id": "33a65d3a-3163-4f91-9eb0-990928a7a320",
+      "name": "Score Portfolio",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        1250
+      ],
+      "parameters": {
+        "jsCode": "// Merges every stored extraction into one current state per project, infers status\n// from dates and signals (status written in emails is never trusted), and scores attention.\nconst cfg = $('Brief Config').first().json._cfg;\nconst DAY = 86400000;\nconst toDate = (s) => (s ? new Date(String(s).slice(0, 10) + 'T00:00:00Z') : null);\nconst today = (() => { const n = (typeof __TEST_NOW__ !== 'undefined') ? __TEST_NOW__ : new Date(); return new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate())); })();\nconst asOf = cfg.asOf ? toDate(cfg.asOf) : today;\nconst days = (a, b) => Math.round((a - b) / DAY);\nconst RULES = { red: 3, amber: 1, milestone_overdue: 3, due_within_7_days_not_green: 2, worsened_since_last_update: 2, stale_over_14_days: 2, risk_flag: 2, decision_needed: 1 };\nconst RANK = { Green: 0, 'Not started': 0, Done: 0, Amber: 1, Red: 2 };\n\n// 1. Flatten rows -> records\nconst records = [];\nconst byDoc = new Map(); // if a document was stored twice (e.g. a re-run), keep the latest copy\nfor (const item of $input.all()) byDoc.set(item.json.doc_id || Math.random(), item);\nfor (const item of byDoc.values()) {\n  const row = item.json;\n  let list = [];\n  try { list = JSON.parse(row.extraction_json || '[]'); } catch (e) { list = []; }\n  for (const p of list) {\n    const effective = p.content_as_of || String(row.received_at || '').slice(0, 10);\n    if (!effective || toDate(effective) > asOf) continue; // ignore info from \"the future\" when replaying\n    records.push({ ...p, effective, received_at: row.received_at, source: row.source });\n  }\n}\n\n// 2. Merge per project: identity fields fill forward; situation fields come from the newest update\nconst FILL = ['project_name', 'owner', 'next_milestone', 'milestone_date', 'proposed_new_date', 'kickoff_date', 'percent_complete'];\nconst SITUATION = ['milestone_met', 'done', 'blockers', 'dependency_open', 'key_person_risk', 'decision_needed', 'decision_deadline', 'worsened_language', 'summary'];\nfunction merge(recs) {\n  const s = { blockers: [] };\n  for (const r of recs) {\n    for (const f of FILL) if (r[f] !== null && r[f] !== undefined && r[f] !== '') s[f] = r[f];\n    if (r.next_milestone && r.milestone_date && !r.proposed_new_date) s.proposed_new_date = null; // new milestone resets an old slip\n    for (const f of SITUATION) s[f] = r[f];\n    s.effective = r.effective; s.source = r.source;\n  }\n  return s;\n}\nfunction status(s, at) {\n  if (s.done) return { status: 'Done' };\n  const kickoff = toDate(s.kickoff_date);\n  if (kickoff && kickoff > at) return { status: 'Not started' };\n  const committed = toDate(s.milestone_date);\n  const due = toDate(s.proposed_new_date) || committed;\n  const overdue = !!committed && committed < at && s.milestone_met !== true;\n  const daysToDue = due ? days(due, at) : null;\n  const slip = committed && s.proposed_new_date ? days(toDate(s.proposed_new_date), committed) : 0;\n  const stale = days(at, toDate(s.effective));\n  const blocked = (s.blockers || []).length > 0;\n  let st = 'Green';\n  if (overdue || (blocked && daysToDue !== null && daysToDue <= 7) || slip >= 14) st = 'Red';\n  else if (blocked || s.dependency_open || s.key_person_risk || slip > 0 || stale > 14) st = 'Amber';\n  return { status: st, overdue, daysToDue, slip, stale, blocked };\n}\n\nconst groups = {};\nfor (const r of records) (groups[r.key] = groups[r.key] || []).push(r);\nconst projects = [];\nfor (const [key, recs] of Object.entries(groups)) {\n  recs.sort((a, b) => a.effective.localeCompare(b.effective) || String(a.received_at).localeCompare(String(b.received_at)));\n  const real = recs.filter((r) => !r.mention_only);\n  if (!real.length) continue;\n  const cur = merge(real);\n  const now = status(cur, asOf);\n  let prevStatus = null;\n  if (real.length > 1) { const prev = merge(real.slice(0, -1)); prevStatus = status(prev, toDate(prev.effective)).status; }\n  const worsened = cur.worsened_language === true || (prevStatus !== null && RANK[now.status] > RANK[prevStatus]);\n  const breakdown = {};\n  if (!['Done', 'Not started'].includes(now.status)) {\n    if (now.status === 'Red') breakdown.red = RULES.red;\n    if (now.status === 'Amber') breakdown.amber = RULES.amber;\n    if (now.overdue) breakdown.milestone_overdue = RULES.milestone_overdue;\n    if (now.daysToDue !== null && now.daysToDue >= 0 && now.daysToDue <= 7 && now.status !== 'Green') breakdown.due_within_7_days_not_green = RULES.due_within_7_days_not_green;\n    if (worsened) breakdown.worsened_since_last_update = RULES.worsened_since_last_update;\n    if (now.stale > 14) breakdown.stale_over_14_days = RULES.stale_over_14_days;\n    if (now.blocked || cur.dependency_open || cur.key_person_risk) breakdown.risk_flag = RULES.risk_flag;\n    if (cur.decision_needed) breakdown.decision_needed = RULES.decision_needed;\n  }\n  projects.push({\n    key, project_id: key.startsWith('NAME:') ? '' : key, project_name: cur.project_name, owner: cur.owner || '',\n    status: now.status, previous_status: prevStatus, score: Object.values(breakdown).reduce((a, b) => a + b, 0), score_breakdown: breakdown,\n    next_milestone: cur.next_milestone || '', milestone_date: cur.milestone_date || '', proposed_new_date: cur.proposed_new_date || '',\n    days_to_due: now.daysToDue, days_since_update: now.stale, blockers: cur.blockers || [], decision_needed: cur.decision_needed || '',\n    dependency_open: !!cur.dependency_open, key_person_risk: !!cur.key_person_risk, summary: cur.summary || '', last_update: cur.effective, updates: real.length,\n    decision_deadline: cur.decision_deadline || '', kickoff_date: cur.kickoff_date || '', overdue: !!now.overdue,\n  });\n}\nconst urgency = (p) => (p.days_to_due === null ? 999 : p.days_to_due);\nprojects.sort((a, b) => b.score - a.score || RANK[b.status] - RANK[a.status] || urgency(a) - urgency(b) || a.project_name.localeCompare(b.project_name));\n\n// What changed since last week: rebuild each project's status as it stood 7 days ago and compare\nconst weekAgo = new Date(asOf.getTime() - 7 * DAY);\nconst before = {};\nfor (const [key, recs] of Object.entries(groups)) {\n  const real = recs.filter((r) => !r.mention_only && toDate(r.effective) <= weekAgo);\n  if (real.length) { const st = merge(real); const r = status(st, weekAgo); before[key] = { status: r.status, stale: r.stale }; }\n}\nconst changes = { has_history: Object.keys(before).length > 0, worse: [], better: [], quiet: [], new: [], done: [] };\nfor (const p of projects) {\n  const was = before[p.key];\n  if (!was) { changes.new.push({ project_name: p.project_name, status: p.status }); continue; }\n  if (p.status === 'Done' && was.status !== 'Done') changes.done.push({ project_name: p.project_name });\n  else if (p.days_since_update > 14 && was.stale <= 14) changes.quiet.push({ project_name: p.project_name, days: p.days_since_update, from: was.status, to: p.status });\n  else if (RANK[p.status] > RANK[was.status]) changes.worse.push({ project_name: p.project_name, from: was.status, to: p.status });\n  else if (RANK[p.status] < RANK[was.status]) changes.better.push({ project_name: p.project_name, from: was.status, to: p.status });\n}\nconst atRisk = projects.filter((p) => p.score > 0);\nconst counts = { Red: 0, Amber: 0, Green: 0, 'Not started': 0, Done: 0 };\nprojects.forEach((p) => { counts[p.status] = (counts[p.status] || 0) + 1; });\nconst monday = new Date(asOf.getTime() - ((asOf.getUTCDay() + 6) % 7) * DAY);\nconst top3 = atRisk.slice(0, 3);\n\n// Dates as people read them: \"Thu 10 Dec\"\nconst DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\nconst MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\nconst asOfIso = asOf.toISOString().slice(0, 10);\nconst label = (iso) => { if (!iso) return ''; if (iso === asOfIso) return 'today'; const d = toDate(iso); return `${DOW[d.getUTCDay()]} ${d.getUTCDate()} ${MON[d.getUTCMonth()]}`; };\n\nfor (const p of projects) {\n  // Decide-by = the earliest date that matters: a deadline stated in the update, or the milestone itself\n  if (p.decision_needed) {\n    const due = p.proposed_new_date || p.milestone_date;\n    const cands = [p.decision_deadline, due].filter((d) => d && d >= asOfIso).sort();\n    p.decide_by = cands[0] || asOfIso; // already overdue or undated: decide now\n    p.decide_by_label = label(p.decide_by);\n  }\n  // Plain tags that say WHY a project needs attention (max 2, most important first)\n  const tagRules = [\n    ['Overdue', p.overdue],\n    ['Blocked', p.blockers.length > 0],\n    ['Due soon', !p.overdue && p.days_to_due !== null && p.days_to_due >= 0 && p.days_to_due <= 7 && p.status !== 'Green'],\n    ['Date moved', !!(p.proposed_new_date && p.milestone_date && p.proposed_new_date !== p.milestone_date)],\n    ['Waiting on others', p.dependency_open],\n    ['Key person away', p.key_person_risk],\n    ['Gone quiet', p.days_since_update > 14],\n  ];\n  p.tags = p.score > 0 ? tagRules.filter(([, on]) => on).map(([t]) => t).slice(0, 2) : [];\n  // Last-week context, shown as a small note on the project\n  const was = before[p.key];\n  p.last_week_status = was ? was.status : null;\n  p.change_note = !was ? (changes.has_history ? 'first update this week' : '')\n    : p.days_since_update > 14 ? `no update for ${p.days_since_update} days`\n    : was.status !== p.status ? `was ${was.status} last week` : '';\n}\nconst decisions = projects.filter((p) => p.decision_needed)\n  .sort((a, b) => a.decide_by.localeCompare(b.decide_by) || b.score - a.score)\n  .map((p) => ({ key: p.key, project_id: p.project_id, project_name: p.project_name, status: p.status, tags: p.tags, owner: p.owner, decision_needed: p.decision_needed, decide_by: p.decide_by, decide_by_label: p.decide_by_label }));\n// Follow-ups: work that has gone quiet (no update for 14+ days) and isn't already a decision\nconst follow_ups = projects.filter((p) => p.days_since_update > 14 && p.status !== 'Done' && !p.decision_needed)\n  .map((p) => ({ key: p.key, project_name: p.project_name, status: p.status, owner: p.owner, days: p.days_since_update,\n    item: p.next_milestone, item_due: p.proposed_new_date || p.milestone_date, last_update: p.last_update }));\nconst turnedRed = changes.worse.filter((x) => x.to === 'Red').length;\nconst plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;\nconst extras = [turnedRed ? `${plural(turnedRed, 'project', 'projects')} turned Red this week` : '', follow_ups.length ? `${follow_ups.length} ${follow_ups.length === 1 ? 'has' : 'have'} gone quiet` : ''].filter(Boolean);\nconst headline = decisions.length ? `${plural(decisions.length, 'decision', 'decisions')} needed, the first by ${decisions[0].decide_by_label}.` : 'No decisions needed this week.';\n\n// The LLM only words things: a factual summary for every project needing attention, and the ask for each decision\nconst llmSystem = `You write a weekly leadership brief. For each project you get the facts as JSON.\nFor each one write:\n- lead: 2 to 4 plain words naming the core problem, based on main_issue but specific where the facts allow, e.g. \"Missed deadline\", \"Stuck on vendor\", \"Pushed back\", \"No cover\", \"Gone quiet\". No full stop.\n- summary: one short factual sentence (max 15 words) on what is wrong right now, without repeating the lead. Facts only: no requests, opinions, recommendations, or history.\n- ask: ONLY if decision_needed is not empty, the decision itself in max 15 words. If there are two options, phrase it as a question (\"Launch Android-only on 14 Dec, or hold both platforms?\"). Do not add a deadline; it is shown separately. Otherwise \"\".\nWrite dates like \"14 Dec\". Never use relative words like \"this Friday\", \"Thursday\" or \"next week\". Never mention Red, Amber or Green.\nDo not invent facts, change dates or add projects.\nReturn ONLY JSON: {\"items\":[{\"project_id\":\"...\",\"lead\":\"...\",\"summary\":\"...\",\"ask\":\"...\"}]} in the same order.`;\nconst facts = atRisk.map((p) => ({ project_id: p.project_id || p.project_name, project_name: p.project_name, owner: p.owner, status: p.status,\n  last_week_status: p.last_week_status, next_milestone: p.next_milestone, milestone_date: label(p.milestone_date), proposed_new_date: label(p.proposed_new_date),\n  milestone_overdue: p.overdue, days_since_update: p.days_since_update, blockers: p.blockers, dependency_open: p.dependency_open, key_person_risk: p.key_person_risk,\n  decision_needed: p.decision_needed, decide_by_label: p.decide_by_label || '', main_issue: (p.tags || [])[0] || '' }));\nconst llm_body = { model: cfg.llm.model, temperature: 0.2, messages: [{ role: 'system', content: llmSystem }, { role: 'user', content: `Today is ${asOfIso}.\\n${JSON.stringify(facts, null, 1)}` }] };\nif (cfg.llm.jsonMode) llm_body.response_format = { type: 'json_object' };\n\nreturn [{ json: {\n  as_of: asOf.toISOString().slice(0, 10), week_of: monday.toISOString().slice(0, 10), scoring_rules: RULES, counts,\n  at_risk: atRisk.length, top_3: top3, next_in_line: atRisk.slice(3, 6).map((p) => ({ project_id: p.project_id, project_name: p.project_name, status: p.status, score: p.score })),\n  projects, changes, decisions, follow_ups, headline, llm_url: cfg.llm.url, llm_body, brief_to: cfg.briefTo,\n} }];\n"
+      }
+    },
+    {
+      "id": "3ca2d2c2-faeb-4f0b-a511-d17995908523",
+      "name": "LLM: Write Why and Ask",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        1250
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.llm_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.llm_body) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 3000
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "LLM API key (Authorization: Bearer ...)"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b86249b3-9a79-468f-b0fa-d54410c8a28b",
+      "name": "Render Brief",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        1250
+      ],
+      "parameters": {
+        "jsCode": "// Turns the scored portfolio (+ the LLM's lead/summary/ask lines) into a lean HTML email:\n// headline, decisions (soonest deadline first), follow-ups, then a status row for every project.\n// If the LLM call failed, plain-language lines are built from the facts instead.\nconst s = $('Score Portfolio').first().json;\nconst resp = $input.first().json || {};\nconst MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\nconst fmt = (iso) => { if (!iso) return ''; const d = new Date(iso + 'T00:00:00Z'); return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`; };\nconst esc = (t) => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst FONT = 'font-family:Arial,Helvetica,sans-serif';\n\nlet lines = [];\ntry {\n  const raw = resp.choices[0].message.content.replace(/```(?:json)?/g, '').trim();\n  lines = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)).items || [];\n} catch (e) { lines = []; }\nconst lineFor = (p) => lines.find((x) => x && (x.project_id === p.project_id || x.project_id === p.project_name || x.project_id === p.key)) || {};\nconst byKey = (k) => s.projects.find((x) => x.key === k) || {};\n\nfunction fallbackSummary(p) {\n  const bits = [];\n  if (p.overdue) bits.push(`${p.next_milestone || 'Milestone'} missed on ${fmt(p.milestone_date)}`);\n  else if (p.proposed_new_date && p.milestone_date) bits.push(`${p.next_milestone || 'Milestone'} moved from ${fmt(p.milestone_date)} to ${fmt(p.proposed_new_date)}`);\n  if (p.blockers.length) bits.push(p.blockers[0]);\n  if (!bits.length && p.days_since_update > 14) bits.push(`no update since ${fmt(p.last_update)}`);\n  if (!bits.length && p.key_person_risk) bits.push('key person unavailable');\n  if (!bits.length && p.dependency_open) bits.push('waiting on another team');\n  const t = bits.join('; ');\n  return t ? t[0].toUpperCase() + t.slice(1) + '.' : 'Needs a closer look.';\n}\nconst summaryFor = (p) => lineFor(p).summary || fallbackSummary(p);\nconst askFor = (d) => lineFor(byKey(d.key)).ask || d.decision_needed.replace(/\\.$/, '') + '.';\n\n// Each project's sentence opens with the problem in plain words (no colours, no tags)\nconst LEAD = { Overdue: 'Missed deadline', Blocked: 'Blocked', 'Due soon': 'Deadline close', 'Date moved': 'Pushed back',\n  'Waiting on others': 'Waiting on others', 'Key person away': 'No cover', 'Gone quiet': 'Gone quiet' };\nconst leadFor = (p) => (lineFor(p).lead || LEAD[(p.tags || [])[0]] || 'Needs a look').replace(/[.:]+$/, '');\nconst muted = (t) => `<div style=\"font-size:12px;color:#6b7280;${FONT}\">${t}</div>`;\nconst h3 = (t) => `<h3 style=\"margin:22px 0 6px;font-size:16px;${FONT}\">${t}</h3>`;\nconst cell = 'border-top:1px solid #e5e7eb;' + FONT;\n\n// Decisions, soonest deadline first\nconst decisionRows = s.decisions.map((d, i) => `<tr>\n  <td style=\"padding:9px 4px 9px 14px;${cell};vertical-align:top;width:22px;color:#6b7280\">${i + 1}.</td>\n  <td style=\"padding:9px 14px 9px 4px;${cell}\"><b>${esc(d.project_name)}</b><br>${esc(askFor(d))}\n  ${muted([esc(d.owner), `<b style=\"color:#111827\">decide by ${esc(d.decide_by_label)}</b>`].filter(Boolean).join(' · '))}</td></tr>`).join('');\nconst decisionsHtml = s.decisions.length\n  ? `<table role=\"presentation\" style=\"width:100%;border-collapse:collapse;background:#f9fafb;border:1px solid #e5e7eb;font-size:14px;${FONT}\">\n     <tr><td colspan=\"2\" style=\"padding:12px 14px 6px;font-size:16px;font-weight:bold;${FONT}\">Decisions needed (${s.decisions.length})</td></tr>${decisionRows}</table>` : '';\n\n// Follow-ups: name the stalled work, so the reader knows what to ask about\nconst followRows = s.follow_ups.map((f) => `<tr><td style=\"padding:9px 0;${cell}\">\n  <b>${esc(f.project_name)}</b><br>Check in with ${esc(f.owner || 'the owner')}: ${f.item ? `${esc(f.item)}${f.item_due ? ` (due ${fmt(f.item_due)})` : ''}` : 'this project'} has had no update in ${f.days} days.</td></tr>`).join('');\nconst followHtml = s.follow_ups.length ? `${h3(`Follow-ups (${s.follow_ups.length})`)}<table role=\"presentation\" style=\"width:100%;border-collapse:collapse;font-size:14px;${FONT}\">${followRows}</table>` : '';\n\n// Status by project: one row per project, every project, most pressing first\nconst statusLine = (p) => {\n  if (p.status === 'Not started') return ['Not started', p.kickoff_date ? `Kicks off ${fmt(p.kickoff_date)}.` : ''];\n  if (p.status === 'Done') return ['Completed', ''];\n  if (p.score === 0) {\n    const due = p.proposed_new_date || p.milestone_date;\n    return ['On track', p.next_milestone ? `${p.next_milestone}${due ? ` due ${fmt(due)}` : ''}.` : ''];\n  }\n  return [leadFor(p), summaryFor(p)];\n};\nconst statusRows = s.projects.map((p) => { const [lead, text] = statusLine(p); return `<tr>\n  <td width=\"36%\" style=\"padding:8px 16px 8px 0;${cell};vertical-align:top;width:36%\"><b>${esc(p.project_name)}</b>${p.owner ? muted(esc(p.owner)) : ''}</td>\n  <td style=\"padding:8px 0;${cell};vertical-align:top\"><b>${esc(lead)}.</b> ${esc(text)}</td></tr>`; }).join('');\nconst statusHtml = `${h3('Status by project')}<table role=\"presentation\" style=\"width:100%;border-collapse:collapse;font-size:14px;${FONT}\">\n  <tr><td width=\"36%\" style=\"padding:0 0 4px;font-size:12px;color:#6b7280;${FONT}\">Project</td><td style=\"padding:0 0 4px;font-size:12px;color:#6b7280;${FONT}\">Status update</td></tr>${statusRows}</table>`;\n\nconst html = `<div style=\"${FONT};max-width:680px;color:#111827;font-size:14px;line-height:1.5\">\n  <p style=\"font-size:17px;margin:0 0 12px\"><b>${esc(s.headline)}</b></p>\n  ${decisionsHtml}${followHtml}${statusHtml}\n</div>`;\n\nconst subject = `Leadership brief, w/c ${fmt(s.week_of)}: ${s.decisions.length ? `${s.decisions.length} decision${s.decisions.length > 1 ? 's' : ''} needed` : 'no decisions needed'}`;\nreturn [{ json: { to: s.brief_to, subject, html } }];\n"
+      }
+    },
+    {
+      "id": "d377b94c-3d63-4cfd-a22e-2c8253b247a9",
+      "name": "Send Brief",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1440,
+        1250
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "466af3db-2864-4c9b-aeee-8eab2f23d4ed",
+      "name": "Send Demo Emails",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        1750
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "0f257ce3-9ae1-4797-a21e-858d89d2ec72",
+      "name": "Build 8 Sample Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        1750
+      ],
+      "parameters": {
+        "jsCode": "// DEMO SEEDER: builds 8 fictional project updates in 8 different formats and sends them\n// to your sources: 6 to Gmail, 1 to Outlook, 1 to Slack. Dates are relative to today, so the\n// demo always produces the same leadership brief whenever you run it.\n// All names, companies and projects are invented.\n\nconst INBOX = 'YOUR_EMAIL+projects@gmail.com';   // <- same address as the Gmail Trigger filter\nconst USE_OUTLOOK = true;                         // false = send the Outlook sample to Gmail instead\nconst OUTLOOK_INBOX = 'YOUR_DEMO_ADDRESS@outlook.com';\nconst USE_SLACK = true;                           // false = send the Slack sample to Gmail instead\nconst NOW = (typeof __TEST_NOW__ !== 'undefined') ? __TEST_NOW__ : new Date();\n\n// ---------- date helpers ----------\nconst T = new Date(Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth(), NOW.getUTCDate()));\nconst addDays = (n) => new Date(T.getTime() + n * 86400000);\nconst iso = (n) => addDays(n).toISOString().slice(0, 10);\nconst DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\nconst MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\nconst human = (n) => { const d = addDays(n); return `${DAYS[d.getUTCDay()]} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`; };\nconst short = (n) => { const d = addDays(n); return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`; };\n\n// ---------- tiny ZIP writer (stored entries) so we can build real .xlsx/.docx files ----------\nconst CRC_TABLE = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();\nconst crc32 = (buf) => { let c = 0xffffffff; for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };\nfunction zip(files) {\n  const locals = []; const centrals = []; let offset = 0;\n  for (const [name, content] of Object.entries(files)) {\n    const data = Buffer.from(content, 'utf8'); const nameBuf = Buffer.from(name, 'utf8'); const crc = crc32(data);\n    const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0, 6); lh.writeUInt16LE(0, 8);\n    lh.writeUInt16LE(0, 10); lh.writeUInt16LE(0x21, 12); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22);\n    lh.writeUInt16LE(nameBuf.length, 26); lh.writeUInt16LE(0, 28);\n    const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0, 8); ch.writeUInt16LE(0, 10);\n    ch.writeUInt16LE(0, 12); ch.writeUInt16LE(0x21, 14); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24);\n    ch.writeUInt16LE(nameBuf.length, 28); ch.writeUInt16LE(0, 30); ch.writeUInt16LE(0, 32); ch.writeUInt16LE(0, 34); ch.writeUInt16LE(0, 36); ch.writeUInt32LE(0, 38); ch.writeUInt32LE(offset, 42);\n    locals.push(lh, nameBuf, data); centrals.push(ch, nameBuf); offset += 30 + nameBuf.length + data.length;\n  }\n  const cd = Buffer.concat(centrals); const end = Buffer.alloc(22);\n  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(0, 4); end.writeUInt16LE(0, 6); end.writeUInt16LE(Object.keys(files).length, 8);\n  end.writeUInt16LE(Object.keys(files).length, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16); end.writeUInt16LE(0, 20);\n  return Buffer.concat([...locals, cd, end]);\n}\nconst esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\n\n// ---------- .xlsx builder (inline strings, multiple sheets) ----------\nfunction xlsx(sheets) {\n  const colName = (i) => String.fromCharCode(65 + i);\n  const files = {\n    '[Content_Types].xml': `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>${sheets.map((_, i) => `<Override PartName=\"/xl/worksheets/sheet${i + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>`).join('')}</Types>`,\n    '_rels/.rels': `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>`,\n    'xl/workbook.xml': `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>${sheets.map((s, i) => `<sheet name=\"${esc(s.name)}\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>`).join('')}</sheets></workbook>`,\n    'xl/_rels/workbook.xml.rels': `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${sheets.map((_, i) => `<Relationship Id=\"rId${i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${i + 1}.xml\"/>`).join('')}</Relationships>`,\n  };\n  sheets.forEach((s, si) => {\n    const rows = s.rows.map((row, ri) => row === null ? '' : `<row r=\"${ri + 1}\">${row.map((v, ci) => v === '' || v === null ? '' : (typeof v === 'number'\n      ? `<c r=\"${colName(ci)}${ri + 1}\"><v>${v}</v></c>`\n      : `<c r=\"${colName(ci)}${ri + 1}\" t=\"inlineStr\"><is><t>${esc(v)}</t></is></c>`)).join('')}</row>`).join('');\n    files[`xl/worksheets/sheet${si + 1}.xml`] = `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>${rows}</sheetData></worksheet>`;\n  });\n  return zip(files);\n}\n\n// ---------- .docx builder (paragraphs, headings, simple tables) ----------\nfunction docx(blocks) {\n  const p = (text, bold) => `<w:p><w:r>${bold ? '<w:rPr><w:b/></w:rPr>' : ''}<w:t xml:space=\"preserve\">${esc(text)}</w:t></w:r></w:p>`;\n  const body = blocks.map((b) => {\n    if (b.table) return `<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr>${b.table.map((r) => `<w:tr>${r.map((c) => `<w:tc>${p(c)}</w:tc>`).join('')}</w:tr>`).join('')}</w:tbl>`;\n    return p(b.text, b.bold);\n  }).join('');\n  return zip({\n    '[Content_Types].xml': `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>`,\n    '_rels/.rels': `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>`,\n    'word/document.xml': `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>${body}<w:sectPr/></w:body></w:document>`,\n  });\n}\nconst bin = (buf, fileName, mimeType) => ({ data: buf.toString('base64'), fileName, mimeType });\nconst XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';\nconst DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';\n\n// ---------- the 8 sample emails ----------\nconst emails = [];\n\n// 1. Fixed key: value template\nemails.push({ format: '1_fixed_template', email_type: 'text', subject: 'Weekly update: Beacon Vendor Portal (PRJ-102)', message:\n`Project: Beacon Vendor Portal\nProject ID: PRJ-102\nOwner: Tom Reyes\nNext milestone: Supplier onboarding wave 2\nMilestone date: ${iso(12)}\n% complete: 60\nBlockers: None\nDecisions needed: None` });\n\n// 2. HTML table digest, several projects in one email\nconst row = (cells) => `<tr>${cells.map((c) => `<td style=\"border:1px solid #ccc;padding:4px 8px\">${c}</td>`).join('')}</tr>`;\nemails.push({ format: '2_html_table', email_type: 'html', subject: 'Programme digest: 4 workstreams', message:\n`<p>Hi all, digest below. Status as of ${human(-9)}.</p>\n<table style=\"border-collapse:collapse\"><tr><th>Project</th><th>Owner</th><th>Status</th><th>Next milestone</th><th>Due</th><th>Notes</th></tr>\n${row(['Falcon Analytics (PRJ-106)', 'Jonas Keller', 'On track', 'Data migration dry run', short(9), '-'])}\n${row(['Gemini Partner API (PRJ-107)', 'Ana Morales', 'On track', 'API go-live', short(6), '-'])}\n${row(['Harbor Field App (PRJ-108)', 'Ravi Shah', 'Not started', 'Kickoff', short(14), 'Team confirmed'])}\n${row(['Iris Data Quality (PRJ-109)', 'Paula Diaz', 'On track', 'UAT', short(20), '-'])}\n</table><p>Thanks, PMO</p>` });\n\n// 3. Informal free text, no project ID, signals that things got worse\nemails.push({ format: '3_free_text', via: 'outlook', email_type: 'text', subject: 'quick note on the app', message:\n`Hi all, quick one on the customer app v2.\n\nWe were green last week, but Apple rejected the iOS build yesterday (privacy manifest issue). The launch on ${human(5)} is now at risk, and marketing has already booked the campaign. The Android build is ready.\n\nWe need a call by Thursday: launch Android-only on ${short(5)}, or hold both platforms until iOS is approved.\n\nSara Okafor\nProduct Lead, Echo` });\n\n// 4. Reply thread: the quoted older message (\"on track\") must be ignored\nemails.push({ format: '4_reply_thread', email_type: 'text', subject: 'RE: Atlas CRM Migration: UAT status', message:\n`Team, update on Atlas (PRJ-101).\n\nUAT sign-off was due on ${human(-3)} and did not happen: 31 test cases are still failing, mostly in lead routing. We are proposing a new sign-off date of ${human(9)}. We need SteerCo to approve the revised date this Friday.\n\nPriya\n\nOn ${human(-12)}, Priya Nair wrote:\n> Atlas is on track. UAT sign-off planned for ${human(-3)}. No blockers.\n> Priya` });\n\n// 5. Excel attachment: header on row 4, an Archive sheet to ignore, one stale row superseded later\nemails.push({ format: '5_excel_attachment', email_type: 'text', subject: 'Infra tracker export (see attached)', message: 'Attached is this week\\'s infra tracker.',\n  attachment: bin(xlsx([\n    { name: 'Tracker', rows: [\n      ['Infrastructure Programme Tracker'], [`Exported ${iso(-8)}`], null,\n      ['Project ID', 'Project', 'Owner', 'Next milestone', 'Milestone date', '% complete', 'Issues', 'Last updated'],\n      ['PRJ-103', 'Cobalt Data Lake', 'Mei Lin Tan', 'Production cutover', iso(2), 70, 'Vendor late on production network config', iso(-8)],\n      ['PRJ-110', 'Kestrel Contract Hub', 'Omar Haddad', 'Legal sign-off on templates', iso(16), 45, 'Waiting on legal review', iso(-8)],\n      ['PRJ-101', 'Atlas CRM Migration', 'Priya Nair', 'UAT sign-off', iso(-3), 85, 'None', iso(-10)],\n    ] },\n    { name: 'Archive', rows: [\n      ['Project ID', 'Project', 'Status', 'Last updated'],\n      ['PRJ-103', 'Cobalt Data Lake', 'Green, no issues', iso(-40)],\n    ] },\n  ]), 'infra_tracker.xlsx', XLSX_MIME) });\n\n// 6. Jira-style CSV: issue rows must be rolled up to project level; Delta has gone quiet\nconst csv = [\n  'Issue key,Summary,Project,Status,Assignee,Due date,Updated',\n  `DEL-12,Payment gateway integration,Delta Billing Revamp,In Progress,Lin Chen,${iso(25)},${iso(-18)}`,\n  `DEL-14,Invoice template redesign,Delta Billing Revamp,To Do,Lin Chen,${iso(30)},${iso(-19)}`,\n  `BEA-7,Supplier onboarding form,Beacon Vendor Portal,Done,Tom Reyes,${iso(-2)},${iso(-1)}`,\n  `BEA-9,Wave 2 supplier invites,Beacon Vendor Portal,In Progress,Tom Reyes,${iso(12)},${iso(-1)}`,\n].join('\\n');\nemails.push({ format: '6_csv_export', email_type: 'text', subject: 'Jira export: DELTA and BEACON', message: 'Weekly Jira export attached.',\n  attachment: bin(Buffer.from(csv, 'utf8'), 'jira_export.csv', 'text/csv') });\n\n// 7. Word minutes: prose and a table inside an attachment; decisions to extract\nemails.push({ format: '7_word_minutes', email_type: 'text', subject: 'SteerCo minutes attached', message: 'Minutes from yesterday\\'s infrastructure SteerCo attached.',\n  attachment: bin(docx([\n    { text: `Infrastructure SteerCo: minutes (${human(-1)})`, bold: true },\n    { text: 'Attendees: M. Tan, O. Haddad, programme director, finance partner' },\n    { text: '1. Cobalt Data Lake (PRJ-103)', bold: true },\n    { text: `The vendor has still not delivered the production network configuration. The cutover planned for ${human(2)} cannot proceed without it. Decision needed from leadership: escalate to the vendor's account director, or move the cutover to ${human(9)}. Owner: Mei Lin Tan.` },\n    { text: '2. Kestrel Contract Hub (PRJ-110)', bold: true },\n    { text: `Legal review of the contract templates is still outstanding. Omar Haddad (project lead) is on leave from ${human(3)} for two weeks and no backup has been named. Decision needed: approve a contractor to cover while Omar is away.` },\n    { table: [['Action', 'Owner', 'Due'], ['Send vendor escalation draft', 'M. Tan', short(1)], ['Propose contractor shortlist', 'O. Haddad', short(2)]] },\n  ]), 'steerco_minutes.docx', DOCX_MIME) });\n\n// 8. Terse mobile reply: lowercase, abbreviations, a date slip and a passing mention\nemails.push({ format: '8_terse_mobile', via: 'slack', email_type: 'text', subject: 'gemini', message:\n`gemini go-live slips to ${short(11)} from ${short(6)}, vendor api not ready. falcon fine fyi\n\nsent from mobile` });\n\nreturn emails.map((e) => {\n  const channel = e.via === 'slack' && USE_SLACK ? 'slack' : 'gmail';\n  const to = e.via === 'outlook' && USE_OUTLOOK ? OUTLOOK_INBOX : INBOX;\n  return {\n  json: { channel, to, subject: e.subject, message: e.message, email_type: e.email_type, format: e.format, has_attachment: !!e.attachment },\n  ...(e.attachment ? { binary: { att: e.attachment } } : {}),\n  };\n});\n"
+      }
+    },
+    {
+      "id": "ae525050-cd19-42e1-a3b7-dbb30836b212",
+      "name": "Post to Slack?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        1750
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "1a510451-e424-4df8-a954-137ff8834e12",
+              "leftValue": "={{ $json.channel }}",
+              "rightValue": "slack",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "47832847-5019-4b41-91b2-167a27a6b059",
+      "name": "Post Sample to Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        1600
+      ],
+      "parameters": {
+        "authentication": "accessToken",
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "list",
+          "value": ""
+        },
+        "messageType": "text",
+        "text": "={{ $json.message }}",
+        "otherOptions": {
+          "includeLinkToWorkflow": false
+        }
+      },
+      "credentials": {
+        "slackApi": {
+          "id": "",
+          "name": "Slack bot token"
+        }
+      }
+    },
+    {
+      "id": "0785d743-01a3-4ef6-888a-2c636ea64009",
+      "name": "Has Attachment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        1800
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "48085425-3d20-4ae5-8826-6a311cdc98f6",
+              "leftValue": "={{ $json.has_attachment }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "29c68c28-b8b9-4557-896c-640d19a83349",
+      "name": "Send Sample With Attachment",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        960,
+        1700
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "={{ $json.email_type }}",
+        "message": "={{ $json.message }}",
+        "options": {
+          "appendAttribution": false,
+          "attachmentsUi": {
+            "attachmentsBinary": [
+              {
+                "property": "att"
+              }
+            ]
+          }
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "ed7cd7a7-f4e0-41d8-9be8-98d23187e305",
+      "name": "Send Sample",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        960,
+        1900
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "={{ $json.email_type }}",
+        "message": "={{ $json.message }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "2aa7df68-b520-4a47-9540-96856f8ef5da",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ],
+      "parameters": {
+        "content": "## Portfolio Pulse: messy project updates in, weekly leadership brief out\n**Lane 1 (ingest, every 5 min):** reads updates from **Gmail, Outlook and Slack** (Teams branch ready for Microsoft 365 work accounts, switched off) in any of 8 formats: templates, HTML tables, free text, reply threads, Excel, CSV, Word minutes, one-line messages. Each source is normalised to one shape, split into documents, Office files converted to text, and a free open-source LLM **extracts facts only**. One row per document goes to the Data Table `project_updates`.\n**Lane 2 (brief, Mondays 07:30):** merges updates per project (newest wins), **infers status in code** from dates and signals (never copied from messages), scores attention, has the LLM write a why/ask line for the top 3, and emails the brief.\n**Lane 3 (demo):** sends 8 fictional samples: 6 to Gmail, 1 to Outlook, 1 to Slack.",
+        "width": 1500,
+        "height": 300,
+        "color": 4
+      }
+    },
+    {
+      "id": "c8262546-eebb-46ae-95b5-a2c77502a77a",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1500,
+        -260
+      ],
+      "parameters": {
+        "content": "## Setup\n1. **Data Table** `project_updates` with 5 string columns: `doc_id`, `message_id`, `received_at`, `source`, `extraction_json`.\n2. **Gmail** credential on all Gmail nodes; replace `YOUR_EMAIL` in the Gmail trigger, *Build 8 Sample Emails* and *Brief Config*.\n3. **LLM:** Header Auth `Authorization: Bearer <free key>` on both LLM nodes; model and URL in *Ingest Config* and *Brief Config*.\n4. **Outlook:** a free Outlook.com account just for this; connect it on *New Outlook Email*; put its address in *Build 8 Sample Emails*.\n5. **Slack:** a free workspace + channel `#project-updates`; a Slack app bot token (scopes `channels:history`, `channels:read`, `chat:write`), invite the bot to the channel, pick the channel in *Get Slack Messages* and *Post Sample to Slack*.\n6. **Teams (optional):** needs a work or school Microsoft 365 account. Enable the 3 Teams nodes, connect, pick team and channel.\n7. Publish, run **Send Demo Emails**, wait 5 to 10 minutes, then run **Run Brief Now**.",
+        "width": 1660,
+        "height": 300,
+        "color": 6
+      }
+    },
+    {
+      "id": "d1e0cdcd-ed8d-4fdd-9ea7-0a2d0a3c2a6d",
+      "name": "Lane 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        200
+      ],
+      "parameters": {
+        "content": "### Lane 1: ingest from Gmail, Outlook, Slack (and Teams), then extract facts",
+        "width": 3580,
+        "height": 760,
+        "color": 7
+      }
+    },
+    {
+      "id": "4e4235ec-66ed-496f-814b-4bef6de49169",
+      "name": "Lane 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        1110
+      ],
+      "parameters": {
+        "content": "### Lane 2: score and write the weekly brief",
+        "width": 1660,
+        "height": 320,
+        "color": 7
+      }
+    },
+    {
+      "id": "95203acc-bc65-45ae-94c1-b74316f98025",
+      "name": "Lane 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        1530
+      ],
+      "parameters": {
+        "content": "### Lane 3: demo data (8 fictional updates across Gmail, Outlook and Slack; dates relative to today)",
+        "width": 1200,
+        "height": 480,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "New Project Update Email": {
+      "main": [
+        [
+          {
+            "node": "Ingest Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New Outlook Email": {
+      "main": [
+        [
+          {
+            "node": "Normalize Outlook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Outlook": {
+      "main": [
+        [
+          {
+            "node": "Ingest Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Slack Every 5 Min": {
+      "main": [
+        [
+          {
+            "node": "Get Slack Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Slack Messages": {
+      "main": [
+        [
+          {
+            "node": "Normalize Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Slack": {
+      "main": [
+        [
+          {
+            "node": "Ingest Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Teams Every 5 Min": {
+      "main": [
+        [
+          {
+            "node": "Get Teams Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Teams Messages": {
+      "main": [
+        [
+          {
+            "node": "Normalize Teams",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Teams": {
+      "main": [
+        [
+          {
+            "node": "Ingest Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ingest Config": {
+      "main": [
+        [
+          {
+            "node": "Split Into Documents",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Into Documents": {
+      "main": [
+        [
+          {
+            "node": "Office File?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Unzip Office File": {
+      "main": [
+        [
+          {
+            "node": "Office XML to Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Office XML to Text": {
+      "main": [
+        [
+          {
+            "node": "Build LLM Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Body and CSV to Text": {
+      "main": [
+        [
+          {
+            "node": "Build LLM Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build LLM Request": {
+      "main": [
+        [
+          {
+            "node": "LLM: Extract Facts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Extract Facts": {
+      "main": [
+        [
+          {
+            "node": "Parse Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Extraction": {
+      "main": [
+        [
+          {
+            "node": "Save Extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Extraction": {
+      "main": [
+        [
+          {
+            "node": "Unique Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Unique Emails": {
+      "main": [
+        [
+          {
+            "node": "Gmail or Outlook?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Office File?": {
+      "main": [
+        [
+          {
+            "node": "Unzip Office File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Body and CSV to Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail or Outlook?": {
+      "main": [
+        [
+          {
+            "node": "Mark Email as Read",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Outlook Email as Read",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every Monday 07:30": {
+      "main": [
+        [
+          {
+            "node": "Brief Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Brief Now": {
+      "main": [
+        [
+          {
+            "node": "Brief Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Brief Config": {
+      "main": [
+        [
+          {
+            "node": "Get All Updates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get All Updates": {
+      "main": [
+        [
+          {
+            "node": "Score Portfolio",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Portfolio": {
+      "main": [
+        [
+          {
+            "node": "LLM: Write Why and Ask",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Write Why and Ask": {
+      "main": [
+        [
+          {
+            "node": "Render Brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Render Brief": {
+      "main": [
+        [
+          {
+            "node": "Send Brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Demo Emails": {
+      "main": [
+        [
+          {
+            "node": "Build 8 Sample Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build 8 Sample Emails": {
+      "main": [
+        [
+          {
+            "node": "Post to Slack?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post to Slack?": {
+      "main": [
+        [
+          {
+            "node": "Post Sample to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Has Attachment?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Attachment?": {
+      "main": [
+        [
+          {
+            "node": "Send Sample With Attachment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Sample",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
