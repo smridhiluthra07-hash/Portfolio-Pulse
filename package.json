@@ -1,0 +1,10 @@
+{
+  "name": "portfolio-pulse",
+  "version": "1.0.0",
+  "description": "n8n + open-source LLM pipeline: project-update emails in 8 formats -> scored weekly leadership brief",
+  "scripts": {
+    "build": "python3 scripts/build_workflow.py",
+    "test": "node tests/test_ingest.js && node tests/test_real_files.js && node tests/test_brief.js"
+  },
+  "license": "MIT"
+}
